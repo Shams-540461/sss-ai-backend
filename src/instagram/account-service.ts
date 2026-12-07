@@ -238,7 +238,7 @@ export async function revokeAccount(
     UPDATE instagram_accounts SET status = 'revoked', updated_at = ? WHERE id = ?
   `).bind(Date.now(), id).run();
 
-  return (result.changes ?? 0) > 0;
+  return (result.meta?.changes ?? 0) > 0;
 }
 
 /**

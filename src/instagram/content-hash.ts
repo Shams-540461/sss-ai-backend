@@ -5,38 +5,56 @@
 
 const ENCODER = new TextEncoder();
 
+export type InstagramContentType = 'post' | 'reel' | 'carousel' | 'story';
+
 /**
  * Canonical representation of content for hashing.
- * Only includes fields that affect the published output.
+ * Includes ALL publishing-relevant fields.
  */
 export interface CanonicalContent {
+  contentType: InstagramContentType;
   caption: string;
   hashtags: string[];
   mediaUrls: string[];
+  scheduledFor: number | null;
 }
 
 /**
  * Normalize content for consistent hashing.
  * - Trims caption
  * - Sorts hashtags alphabetically (case-insensitive)
- * - Sorts media URLs alphabetically
- * - Filters empty values
+ * - PRESERVES media URL order for carousel (critical for multi-image posts)
+ * - Sorts media URLs alphabetically for non-carousel types
+ * - Includes contentType and scheduledFor
  */
 export function normalizeContent(
+  contentType: InstagramContentType,
   caption: string,
   hashtags: string[],
-  mediaUrls: string[]
+  mediaUrls: string[],
+  scheduledFor: number | null
 ): CanonicalContent {
+  const normalizedHashtags = [...(hashtags ?? [])]
+    .map(h => h.trim().toLowerCase())
+    .filter(h => h.length > 0)
+    .sort();
+
+  // Preserve original order for carousel (multi-image/video posts)
+  // Sort alphabetically for other types
+  const normalizedMediaUrls = [...(mediaUrls ?? [])]
+    .map(u => u.trim())
+    .filter(u => u.length > 0);
+
+  const orderedMediaUrls = contentType === 'carousel'
+    ? normalizedMediaUrls  // Preserve order for carousel
+    : normalizedMediaUrls.sort(); // Sort for single post, reel, story
+
   return {
+    contentType,
     caption: caption?.trim() ?? '',
-    hashtags: [...(hashtags ?? [])]
-      .map(h => h.trim().toLowerCase())
-      .filter(h => h.length > 0)
-      .sort(),
-    mediaUrls: [...(mediaUrls ?? [])]
-      .map(u => u.trim())
-      .filter(u => u.length > 0)
-      .sort(),
+    hashtags: normalizedHashtags,
+    mediaUrls: orderedMediaUrls,
+    scheduledFor: scheduledFor ?? null,
   };
 }
 
@@ -45,11 +63,13 @@ export function normalizeContent(
  * Returns hex-encoded hash string.
  */
 export async function computeContentHash(
+  contentType: InstagramContentType,
   caption: string,
   hashtags: string[],
-  mediaUrls: string[]
+  mediaUrls: string[],
+  scheduledFor: number | null
 ): Promise<string> {
-  const canonical = normalizeContent(caption, hashtags, mediaUrls);
+  const canonical = normalizeContent(contentType, caption, hashtags, mediaUrls, scheduledFor);
   const json = JSON.stringify(canonical);
   const data = ENCODER.encode(json);
   const hashBuffer = await crypto.subtle.digest('SHA-256', data);
@@ -62,12 +82,14 @@ export async function computeContentHash(
  * Returns true if content has NOT been modified.
  */
 export async function verifyContentHash(
+  contentType: InstagramContentType,
   caption: string,
   hashtags: string[],
   mediaUrls: string[],
+  scheduledFor: number | null,
   expectedHash: string
 ): Promise<boolean> {
-  const actualHash = await computeContentHash(caption, hashtags, mediaUrls);
+  const actualHash = await computeContentHash(contentType, caption, hashtags, mediaUrls, scheduledFor);
   return actualHash === expectedHash;
 }
 
@@ -81,12 +103,14 @@ export interface ContentHashRecord {
 }
 
 export async function createContentHashRecord(
+  contentType: InstagramContentType,
   caption: string,
   hashtags: string[],
-  mediaUrls: string[]
+  mediaUrls: string[],
+  scheduledFor: number | null
 ): Promise<ContentHashRecord> {
   return {
-    hash: await computeContentHash(caption, hashtags, mediaUrls),
+    hash: await computeContentHash(contentType, caption, hashtags, mediaUrls, scheduledFor),
     algorithm: 'SHA-256',
     computedAt: Date.now(),
   };

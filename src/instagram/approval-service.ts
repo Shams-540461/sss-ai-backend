@@ -154,6 +154,7 @@ export async function getPendingApprovals(
 
 /**
  * Submit draft for approval - computes content hash and sets status.
+ * Includes all publishing-relevant fields in hash.
  */
 export async function submitForApproval(
   env: ApprovalEnvironment,
@@ -172,8 +173,14 @@ export async function submitForApproval(
     return { success: false, error: 'Draft must have at least one media URL' };
   }
 
-  // Compute content hash
-  const contentHash = await computeContentHash(draft.caption, draft.hashtags, draft.mediaUrls);
+  // Compute content hash with ALL publishing-relevant fields
+  const contentHash = await computeContentHash(
+    draft.contentType,
+    draft.caption,
+    draft.hashtags,
+    draft.mediaUrls,
+    draft.scheduledFor ?? null
+  );
 
   const now = Date.now();
   const result = await env.DB.prepare(`
@@ -205,6 +212,7 @@ export async function submitForApproval(
 /**
  * Process owner approval/rejection decision.
  * Verifies content hash matches, then creates immutable approval record.
+ * Uses atomic conditional update to prevent race conditions.
  */
 export async function processApprovalDecision(
   env: ApprovalEnvironment,
@@ -219,11 +227,13 @@ export async function processApprovalDecision(
     return { success: false, error: `Draft is not pending approval (current: ${draft.status})` };
   }
 
-  // Verify content hash matches current draft content
+  // Verify content hash matches current draft content (with all fields)
   const hashValid = await verifyContentHash(
+    draft.contentType,
     draft.caption,
     draft.hashtags,
     draft.mediaUrls,
+    draft.scheduledFor ?? null,
     params.contentHash
   );
 
@@ -250,11 +260,8 @@ export async function processApprovalDecision(
   const now = Date.now();
 
   if (params.decision === 'approve') {
-    // Create immutable approval record (write-once)
-    if (draft.approvalApprovedBy || draft.approvalApprovedAt) {
-      return { success: false, error: 'Draft already has an approval record' };
-    }
-
+    // ATOMIC conditional update: only approve if no existing approval
+    // This prevents race conditions where concurrent requests could create duplicate approvals
     const result = await env.DB.prepare(`
       UPDATE content_queue
       SET status = 'approved',
@@ -263,11 +270,18 @@ export async function processApprovalDecision(
           approval_signature = ?,
           updated_at = ?
       WHERE id = ?
+        AND approval_approved_by IS NULL
+        AND approval_approved_at IS NULL
       RETURNING *
     `).bind(params.ownerId, now, params.signature, now, params.draftId).run();
 
     if (!result.results?.[0]) {
-      return { success: false, error: 'Failed to record approval' };
+      // Check if it was already approved
+      const checkDraft = await getDraft(env, params.draftId);
+      if (checkDraft?.approvalApprovedBy) {
+        return { success: false, error: 'Draft already has an approval record' };
+      }
+      return { success: false, error: 'Failed to record approval - draft may have been modified concurrently' };
     }
 
     await writeAuditLog(env, {
@@ -285,18 +299,19 @@ export async function processApprovalDecision(
 
     return { success: true, draft: rowToDraft(result.results[0]) };
   } else {
-    // Rejection
+    // Rejection - also use conditional update for consistency
     const result = await env.DB.prepare(`
       UPDATE content_queue
       SET status = 'rejected',
           error_message = ?,
           updated_at = ?
       WHERE id = ?
+        AND status = 'pending_approval'
       RETURNING *
     `).bind(params.note ?? 'Rejected by owner', now, params.draftId).run();
 
     if (!result.results?.[0]) {
-      return { success: false, error: 'Failed to record rejection' };
+      return { success: false, error: 'Failed to record rejection - draft may not be in pending_approval status' };
     }
 
     await writeAuditLog(env, {
@@ -318,6 +333,7 @@ export async function processApprovalDecision(
 /**
  * Update draft content - invalidates any existing approval.
  * Any content modification requires re-approval.
+ * Uses atomic compare-and-set for content hash verification.
  */
 export async function updateDraftContent(
   env: ApprovalEnvironment,
@@ -337,12 +353,17 @@ export async function updateDraftContent(
   const newCaption = updates.caption ?? draft.caption;
   const newHashtags = updates.hashtags ?? draft.hashtags;
   const newMediaUrls = updates.mediaUrls ?? draft.mediaUrls;
+  const newScheduledFor = updates.scheduledFor ?? draft.scheduledFor;
 
   // If content changed and there was an approval, reset to draft
   const contentChanged =
     newCaption !== draft.caption ||
     JSON.stringify([...newHashtags].sort()) !== JSON.stringify([...draft.hashtags].sort()) ||
-    JSON.stringify([...newMediaUrls].sort()) !== JSON.stringify([...draft.mediaUrls].sort());
+    // For carousel, preserve order comparison; for others, sorted comparison
+    (draft.contentType === 'carousel'
+      ? JSON.stringify(newMediaUrls) !== JSON.stringify(draft.mediaUrls)
+      : JSON.stringify([...newMediaUrls].sort()) !== JSON.stringify([...draft.mediaUrls].sort())) ||
+    newScheduledFor !== draft.scheduledFor;
 
   const newStatus = contentChanged && draft.approvalApprovedBy ? 'draft' : draft.status;
 
@@ -547,14 +568,14 @@ export async function getAuditLog(
   `).bind(entityType, entityId).all();
 
   return (result.results ?? []).map(row => ({
-    id: row.id,
-    actorType: row.actor_type,
-    actorId: row.actor_id,
-    action: row.action,
-    entityType: row.entity_type,
-    entityId: row.entity_id,
-    details: row.details,
-    ipAddress: row.ip_address,
-    createdAt: row.created_at,
+    id: row.id as number,
+    actorType: row.actor_type as 'owner' | 'system' | 'ai',
+    actorId: row.actor_id as string,
+    action: row.action as string,
+    entityType: row.entity_type as string,
+    entityId: row.entity_id as number,
+    details: row.details as string | undefined,
+    ipAddress: row.ip_address as string | undefined,
+    createdAt: row.created_at as number,
   }));
 }
