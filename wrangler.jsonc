@@ -35,5 +35,34 @@
 				"period": 60
 			}
 		}
-	]
+	],
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "sss-ai-backend",
+			"database_id": "replace-with-d1-database-id"
+		}
+	],
+	"kv_namespaces": [
+		{
+			"binding": "OAUTH_STATE_KV",
+			"id": "replace-with-kv-namespace-id",
+			"preview_id": "replace-with-preview-kv-namespace-id"
+		}
+	],
+	"r2_buckets": [
+		{
+			"binding": "INSTAGRAM_MEDIA",
+			"bucket_name": "sss-instagram-media"
+		}
+	],
+	"triggers": {
+		"crons": [
+			"*/5 * * * *",
+			"0 2 * * *",
+			"0 3 * * *",
+			"0 * * * *",
+			"0 4 * * 0"
+		]
+	}
 }
