@@ -1,29 +1,19 @@
 /**
- * Instagram Authentication — Fail-closed implementation.
+ * Instagram Authentication — Firebase ID Token Verification.
  *
- * This module provides authentication for Instagram endpoints.
- * Currently fails closed (returns null) until a real identity provider
- * and token verification configuration are established.
+ * Verifies Firebase ID tokens (RS256) using Google's published JWKS endpoint.
+ * Enforces: valid signature, correct issuer/audience, non-expired, valid subject,
+ * and Firebase sign_in_provider != 'anonymous'. Owner UID must match
+ * INSTAGRAM_OWNER_UID secret.
  *
- * REQUIRED INFORMATION TO ENABLE REAL AUTHENTICATION:
- * 1. Identity Provider: Firebase Auth, Auth0, custom JWT, or other
- * 2. JWKS endpoint URL (for RS256/ES256) or shared secret (for HS256)
- * 3. Expected JWT issuer (iss claim)
- * 4. Expected JWT audience (aud claim)
- * 5. Flutter app private key for token signing (if custom JWT)
- * 6. Whether X-SSS-Client-ID should be bound to JWT claims
- *
- * DO NOT INVENT an authentication provider or JWT issuer.
- * Integration requires coordination with the SSS mobile app team.
+ * Fail-closed on all errors: missing config, network, verification, authorization.
  */
 
 export interface AuthConfig {
-  // Set these via wrangler secrets/vars when real auth is configured
-  jwtJwksUri?: string;
-  jwtIssuer?: string;
-  jwtAudience?: string;
-  jwtAlgorithm?: 'RS256' | 'ES256' | 'HS256';
-  hmacSecret?: string; // For HS256 only
+  firebaseJwksUri: string;
+  firebaseIssuer: string;
+  firebaseAudience: string;
+  ownerUid: string; // Required secret: INSTAGRAM_OWNER_UID
 }
 
 export interface VerifiedClaims {
@@ -32,7 +22,11 @@ export interface VerifiedClaims {
   exp: number;
   iss: string;
   aud: string;
-  clientId?: string;
+  authTime: number;
+  firebase: {
+    identities: Record<string, string[]>;
+    sign_in_provider: string;
+  };
 }
 
 export interface AuthResult {
@@ -42,55 +36,275 @@ export interface AuthResult {
   error?: string;
 }
 
+interface JWKSKey {
+  kty: string;
+  use?: string;
+  kid?: string;
+  alg?: string;
+  n: string; // RSA modulus
+  e: string; // RSA exponent
+}
+
+interface JWKSResponse {
+  keys: JWKSKey[];
+}
+
+// JWKS cache with TTL
+let jwksCache: { keys: JWKSKey[]; fetchedAt: number; maxAge: number } | null = null;
+const DEFAULT_JWKS_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour default
+
 /**
- * Verify JWT using RS256/ES256 with JWKS.
- * STUB: Throws error — real implementation requires JWKS fetching, key validation, and JWT verification.
- * DO NOT CLAIM THIS WORKS. Replace with actual crypto.subtle.verify() implementation when config is ready.
+ * Base64URL decode helper.
  */
-async function verifyRS256(
-  _token: string,
-  _jwksKeys: any[],
-  _expectedIssuer: string,
-  _expectedAudience: string
-): Promise<VerifiedClaims> {
-  throw new Error('STUB: RS256/ES256 verification not implemented. Requires JWKS fetch, key selection, and crypto.subtle.verify.');
+function base64UrlDecode(str: string): Uint8Array {
+  const base64 = str.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+  const binary = atob(padded);
+  return Uint8Array.from(binary, c => c.charCodeAt(0));
 }
 
 /**
- * Verify JWT using HS256 with shared secret.
- * STUB: Throws error — real implementation requires crypto.subtle.sign/verify with HMAC.
- * DO NOT CLAIM THIS WORKS. Replace with actual HMAC verification when config is ready.
+ * Parse JWT header and payload (without verification).
  */
-async function verifyHS256(
-  _token: string,
-  _secret: string,
-  _expectedIssuer: string,
-  _expectedAudience: string
-): Promise<VerifiedClaims> {
-  throw new Error('STUB: HS256 verification not implemented. Requires crypto.subtle.importKey and verify.');
+function parseJwtUnverified(token: string): { header: any; payload: any; signingInput: string; signature: Uint8Array } {
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Invalid JWT format: expected 3 parts');
+  }
+
+  const [headerB64, payloadB64, signatureB64] = parts;
+
+  const header = JSON.parse(new TextDecoder().decode(base64UrlDecode(headerB64)));
+  const payload = JSON.parse(new TextDecoder().decode(base64UrlDecode(payloadB64)));
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const signature = base64UrlDecode(signatureB64);
+
+  return { header, payload, signingInput, signature };
 }
 
 /**
- * Fetch JWKS from configured endpoint with caching.
- * STUB: Throws error — real implementation requires HTTP fetch, caching, and key parsing.
- * DO NOT CLAIM THIS WORKS. Replace with actual JWKS client when config is ready.
+ * Convert JWKS RSA key to CryptoKey for verification.
  */
-async function fetchJWKS(_jwksUri: string): Promise<any[]> {
-  throw new Error('STUB: JWKS fetch not implemented. Requires HTTP client, caching, and JWK parsing.');
+async function importRsaKey(jwk: JWKSKey): Promise<CryptoKey> {
+  if (!jwk.n || !jwk.e) {
+    throw new Error('RSA JWK missing n or e parameter');
+  }
+
+  const keyData = {
+    kty: 'RSA',
+    n: jwk.n,
+    e: jwk.e,
+    alg: jwk.alg || 'RS256',
+    ext: true,
+  };
+
+  return crypto.subtle.importKey(
+    'jwk',
+    keyData,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['verify']
+  );
+}
+
+/**
+ * Fetch JWKS from Google's endpoint with caching.
+ * Respects Cache-Control max-age header.
+ */
+async function fetchJWKS(jwksUri: string): Promise<JWKSKey[]> {
+  const now = Date.now();
+
+  // Return cached keys if still valid
+  if (jwksCache && now - jwksCache.fetchedAt < jwksCache.maxAge) {
+    return jwksCache.keys;
+  }
+
+  const response = await fetch(jwksUri, {
+    method: 'GET',
+    headers: { 'Accept': 'application/json' },
+  });
+
+  if (!response.ok) {
+    throw new Error(`JWKS fetch failed: ${response.status} ${response.statusText}`);
+  }
+
+  // Parse Cache-Control for max-age
+  let maxAge = DEFAULT_JWKS_MAX_AGE_MS;
+  const cacheControl = response.headers.get('Cache-Control');
+  if (cacheControl) {
+    const match = cacheControl.match(/max-age=(\d+)/);
+    if (match) {
+      maxAge = parseInt(match[1], 10) * 1000;
+    }
+  }
+
+  const jwks: JWKSResponse = await response.json();
+
+  if (!jwks.keys || !Array.isArray(jwks.keys) || jwks.keys.length === 0) {
+    throw new Error('JWKS response contains no keys');
+  }
+
+  // Filter to RSA RS256 keys only
+  const supportedKeys = jwks.keys.filter(key =>
+    key.kty === 'RSA' && (key.alg === 'RS256' || !key.alg) && key.use !== 'enc'
+  );
+
+  if (supportedKeys.length === 0) {
+    throw new Error('JWKS contains no supported RSA RS256 keys');
+  }
+
+  // Cache the keys
+  jwksCache = { keys: supportedKeys, fetchedAt: now, maxAge };
+
+  return supportedKeys;
+}
+
+/**
+ * Verify Firebase ID token using RS256 with JWKS.
+ * Validates: signature, algorithm, issuer, audience, exp, iat, auth_time, sub,
+ * and Firebase sign_in_provider != 'anonymous'.
+ */
+async function verifyFirebaseIdToken(
+  token: string,
+  jwksKeys: JWKSKey[],
+  expectedIssuer: string,
+  expectedAudience: string,
+  expectedOwnerUid: string
+): Promise<VerifiedClaims> {
+  const { header, payload, signingInput, signature } = parseJwtUnverified(token);
+
+  // Validate algorithm
+  if (header.alg !== 'RS256') {
+    throw new Error(`Unsupported algorithm: ${header.alg}. Expected RS256`);
+  }
+
+  // Find matching key by kid
+  const keyId = header.kid;
+  let jwk: JWKSKey | undefined;
+
+  if (keyId) {
+    jwk = jwksKeys.find(k => k.kid === keyId);
+    if (!jwk) {
+      throw new Error(`Key ID '${keyId}' not found in JWKS`);
+    }
+  } else {
+    jwk = jwksKeys[0];
+    if (!jwk) {
+      throw new Error('No keys available in JWKS');
+    }
+  }
+
+  // Import the public key
+  const cryptoKey = await importRsaKey(jwk);
+
+  // Verify signature
+  const encoder = new TextEncoder();
+  const data = encoder.encode(signingInput);
+  const isValid = await crypto.subtle.verify(
+    { name: 'RSASSA-PKCS1-v1_5' },
+    cryptoKey,
+    signature,
+    data
+  );
+
+  if (!isValid) {
+    throw new Error('Invalid JWT signature');
+  }
+
+  // Validate standard claims
+  const now = Math.floor(Date.now() / 1000);
+  const clockSkew = 30; // 30 seconds tolerance
+
+  // Required claims
+  if (!payload.sub || typeof payload.sub !== 'string') {
+    throw new Error('Missing or invalid "sub" claim');
+  }
+  if (typeof payload.iat !== 'number') {
+    throw new Error('Missing or invalid "iat" claim');
+  }
+  if (typeof payload.exp !== 'number') {
+    throw new Error('Missing or invalid "exp" claim');
+  }
+  if (!payload.iss || typeof payload.iss !== 'string') {
+    throw new Error('Missing or invalid "iss" claim');
+  }
+  if (!payload.aud) {
+    throw new Error('Missing or invalid "aud" claim');
+  }
+  if (typeof payload.auth_time !== 'number') {
+    throw new Error('Missing or invalid "auth_time" claim');
+  }
+
+  // Validate issuer
+  if (payload.iss !== expectedIssuer) {
+    throw new Error(`Invalid issuer: expected "${expectedIssuer}", got "${payload.iss}"`);
+  }
+
+  // Validate audience (can be string or array)
+  const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  if (!audiences.includes(expectedAudience)) {
+    throw new Error(`Invalid audience: expected "${expectedAudience}", got "${JSON.stringify(payload.aud)}"`);
+  }
+
+  // Validate expiry
+  if (payload.exp < now - clockSkew) {
+    throw new Error('Token expired');
+  }
+
+  // Validate issued-at (not in future)
+  if (payload.iat > now + clockSkew) {
+    throw new Error('Token issued in the future');
+  }
+
+  // Validate auth_time (not in future)
+  if (payload.auth_time > now + clockSkew) {
+    throw new Error('auth_time in the future');
+  }
+
+  // Validate Firebase-specific claims
+  if (!payload.firebase || typeof payload.firebase !== 'object') {
+    throw new Error('Missing "firebase" claim');
+  }
+
+  const signInProvider = payload.firebase.sign_in_provider;
+  if (!signInProvider || typeof signInProvider !== 'string') {
+    throw new Error('Missing "firebase.sign_in_provider" claim');
+  }
+
+  // Reject anonymous users
+  if (signInProvider === 'anonymous') {
+    throw new Error('Anonymous users are not authorized');
+  }
+
+  // Validate owner UID matches expected
+  if (payload.sub !== expectedOwnerUid) {
+    throw new Error('UID does not match authorized owner');
+  }
+
+  return {
+    sub: payload.sub,
+    iat: payload.iat,
+    exp: payload.exp,
+    iss: payload.iss,
+    aud: expectedAudience,
+    authTime: payload.auth_time,
+    firebase: {
+      identities: payload.firebase.identities || {},
+      sign_in_provider: signInProvider,
+    },
+  };
 }
 
 /**
  * Main authentication function for Instagram endpoints.
- * FAILS CLOSED: Returns { success: false } if no valid configuration.
+ * FAILS CLOSED: Returns { success: false } on any error.
  *
- * IMPORTANT: RS256/ES256/HS256 verification functions are STUBS that throw errors.
- * Real JWT verification is NOT IMPLEMENTED. To enable:
- * 1. Configure JWT_JWKS_URI, JWT_ISSUER, JWT_AUDIENCE (or JWT_HMAC_SECRET) in wrangler secrets
- * 2. Implement verifyRS256/verifyHS256/fetchJWKS with actual crypto.subtle operations
- * 3. The Flutter app must then send valid JWTs in Authorization header
- *
- * Current behavior with config set: throws "STUB: ... not implemented" error → caught → returns 401
- * Current behavior without config: returns 401 "Instagram authentication not configured"
+ * Flow:
+ * 1. Extract Bearer token from Authorization header
+ * 2. Check if Firebase config is complete (JWKS URI, issuer, audience, owner UID)
+ * 3. Fetch JWKS keys (cached)
+ * 4. Verify Firebase ID token signature and claims
+ * 5. Return ownerId from verified 'sub' claim
  */
 export async function verifyInstagramAuth(
   request: Request,
@@ -103,37 +317,32 @@ export async function verifyInstagramAuth(
 
   const token = authHeader.slice(7);
 
-  // Check if real authentication is configured
-  const hasJwksConfig = env.jwtJwksUri && env.jwtIssuer && env.jwtAudience;
-  const hasHmacConfig = env.hmacSecret && env.jwtIssuer && env.jwtAudience;
+  // Check if Firebase authentication is fully configured
+  const hasConfig = env.firebaseJwksUri && env.firebaseIssuer && env.firebaseAudience && env.ownerUid;
 
-  if (!hasJwksConfig && !hasHmacConfig) {
+  if (!hasConfig) {
     // FAIL CLOSED: No authentication provider configured
     return {
       success: false,
-      error: 'Instagram authentication not configured. Contact administrator to set up JWT verification.'
+      error: 'Instagram authentication not configured. Contact administrator.'
     };
   }
 
   try {
-    let claims: VerifiedClaims;
-
-    if (hasJwksConfig) {
-      const jwksKeys = await fetchJWKS(env.jwtJwksUri!);
-      claims = await verifyRS256(token, jwksKeys, env.jwtIssuer!, env.jwtAudience!);
-    } else {
-      claims = await verifyHS256(token, env.hmacSecret!, env.jwtIssuer!, env.jwtAudience!);
-    }
-
-    // Optional: Bind X-SSS-Client-ID to JWT
-    const clientId = request.headers.get('X-SSS-Client-ID')?.trim();
-    if (clientId && claims.clientId && claims.clientId !== clientId) {
-      return { success: false, error: 'Client ID mismatch' };
-    }
+    const jwksKeys = await fetchJWKS(env.firebaseJwksUri);
+    const claims = await verifyFirebaseIdToken(
+      token,
+      jwksKeys,
+      env.firebaseIssuer,
+      env.firebaseAudience,
+      env.ownerUid
+    );
 
     return { success: true, ownerId: claims.sub, claims };
   } catch (e) {
-    return { success: false, error: 'Invalid or expired token' };
+    // Fail closed on any verification error
+    const message = e instanceof Error ? e.message : 'Invalid or expired token';
+    return { success: false, error: message };
   }
 }
 
@@ -143,10 +352,16 @@ export async function verifyInstagramAuth(
  */
 export function getAuthConfig(env: any): AuthConfig {
   return {
-    jwtJwksUri: env.JWT_JWKS_URI,
-    jwtIssuer: env.JWT_ISSUER,
-    jwtAudience: env.JWT_AUDIENCE,
-    jwtAlgorithm: env.JWT_ALGORITHM as AuthConfig['jwtAlgorithm'],
-    hmacSecret: env.JWT_HMAC_SECRET,
+    firebaseJwksUri: env.FIREBASE_JWKS_URI,
+    firebaseIssuer: env.FIREBASE_ISSUER,
+    firebaseAudience: env.FIREBASE_AUDIENCE,
+    ownerUid: env.INSTAGRAM_OWNER_UID,
   };
+}
+
+/**
+ * Clear JWKS cache (for testing).
+ */
+export function clearJwksCache(): void {
+  jwksCache = null;
 }

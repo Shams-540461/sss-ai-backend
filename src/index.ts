@@ -159,12 +159,11 @@ type AppEnvironment =
 		META_APP_ID?: string;
 		META_APP_SECRET?: string;
 		META_REDIRECT_URI?: string;
-		// JWT authentication config (set via wrangler secrets/vars when ready)
-		JWT_JWKS_URI?: string;
-		JWT_ISSUER?: string;
-		JWT_AUDIENCE?: string;
-		JWT_ALGORITHM?: string;
-		JWT_HMAC_SECRET?: string;
+		// Firebase ID Token verification config
+		FIREBASE_JWKS_URI?: string;
+		FIREBASE_ISSUER?: string;
+		FIREBASE_AUDIENCE?: string;
+		INSTAGRAM_OWNER_UID?: string;
 	};
 
 const commonHeaders = {
@@ -474,6 +473,13 @@ async function handleInstagramRoutes(
 	if (path === '/api/instagram/ai/languages' && method === 'GET') {
 		const languages = getSupportedLanguages();
 		return successResponse({ languages });
+	}
+
+	// Only Instagram routes require owner authentication.
+	// Non-Instagram routes (e.g. /api/chat, /api/vision-ocr) fall through
+	// to their own router handlers.
+	if (!path.startsWith('/api/instagram/')) {
+		return null;
 	}
 
 	// Authenticate owner for protected endpoints
